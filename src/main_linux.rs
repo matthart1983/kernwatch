@@ -20,6 +20,47 @@ static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop_signal(_: libc::c_int) {
     EXIT_REQUESTED.store(true, Ordering::Relaxed);
 }
+/// Waits for terminal input before crossterm is asked to read it. Once the terminal has gone,
+/// crossterm 0.29 retries the failed read forever inside `event::poll`, so the main loop would
+/// never see a stop signal or a quit.
+struct TerminalInput {
+    fd: libc::c_int,
+    _tty: Option<std::fs::File>,
+}
+impl TerminalInput {
+    /// Picks the same input as crossterm: stdin if it is a terminal, otherwise `/dev/tty`.
+    fn open() -> io::Result<Self> {
+        use std::{io::IsTerminal, os::fd::AsRawFd};
+        if io::stdin().is_terminal() {
+            return Ok(Self {
+                fd: libc::STDIN_FILENO,
+                _tty: None,
+            });
+        }
+        let tty = std::fs::File::open("/dev/tty")?;
+        Ok(Self {
+            fd: tty.as_raw_fd(),
+            _tty: Some(tty),
+        })
+    }
+    /// Returns false once the terminal has closed. A signal, including a resize, ends the wait early.
+    fn wait(&self, timeout: Duration) -> io::Result<bool> {
+        let mut input = libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `input` is one valid pollfd and `fd` stays open as long as `self`.
+        if unsafe { libc::poll(&mut input, 1, timeout.as_millis() as libc::c_int) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+            input.revents = 0;
+        }
+        Ok(input.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0)
+    }
+}
 struct Guard;
 impl Drop for Guard {
     fn drop(&mut self) {
@@ -309,6 +350,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut dirty = true;
     let mut input_at: Option<Instant> = None;
     let result = (|| -> io::Result<()> {
+        let input = TerminalInput::open()?;
+        let mut input_pending = false;
         while !app.quit && !EXIT_REQUESTED.load(Ordering::Relaxed) {
             let before_tick = (app.replay_index, app.status.clone());
             app.tick(last_tick.elapsed().as_millis() as u64);
@@ -433,7 +476,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(at) = input_at.take() { kernwatch::cpu_cost::observe("input_to_draw_us", at.elapsed().as_micros() as u64); }
             dirty = false;
             }
-            if event::poll(Duration::from_millis(100))? {
+            // Crossterm may already hold parsed keys, for example from a paste, so don't wait then.
+            let wait = if input_pending { Duration::ZERO } else { Duration::from_millis(100) };
+            if !input.wait(wait)? || EXIT_REQUESTED.load(Ordering::Relaxed) {
+                break;
+            }
+            input_pending = event::poll(Duration::ZERO)?;
+            if input_pending {
                 let event = event::read()?;
                 input_at = Some(Instant::now());
                 dirty |= matches!(event, Event::Key(_) | Event::Resize(_, _));
