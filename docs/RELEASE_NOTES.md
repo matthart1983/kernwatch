@@ -1,3 +1,10 @@
+## kernwatch v0.5.2
+
+Fixes kernwatch staying alive after its terminal window was closed.
+
+- Closing the terminal now ends kernwatch. Before, it kept running at about 100% of a CPU core with no window, and `kill` had no effect. If you have closed a terminal on 0.5.1, check for a leftover with `pgrep -a kernwatch` and stop it with `kill -9`.
+- Update serde and serde_json for three security advisories: RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+
 ## kernwatch v0.5.1
 
 Fixes the Flame picker's search, which misreported the process it found, and an eBPF view that kept forgetting its programs. Both turned up while recording demos on real data.
